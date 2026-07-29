@@ -28,6 +28,7 @@
 #include "asn_internal.h"
 #include "LAYER2/NR_MAC_gNB/nr_mac_gNB.h"
 #include "LAYER2/NR_MAC_gNB/mac_proto.h"
+#include "LAYER2/NR_MAC_gNB/gNB_scheduler_ulsch_MU_MIMO_policies.h"
 #include "common/5g_platform_types.h"
 #include "common/config/config_paramdesc.h"
 #include "common/config/config_userapi.h"
@@ -1650,6 +1651,7 @@ static nr_mac_config_t get_mac_config(configmodule_interface_t *cfg,
   config.ul_prbblack_SNR_threshold = *gpd(macrlc_p, macrlc_np, MACRLC_UL_PRBBLACK_SNR_THRESHOLD)->iptr;
   config.pucch.failure_thres = *gpd(macrlc_p, macrlc_np, MACRLC_PUCCHFAILURETHRES)->iptr;
   config.pusch.failure_thres = *gpd(macrlc_p, macrlc_np, MACRLC_PUSCHFAILURETHRES)->iptr;
+  config.ul_mu_mimo = *gpd(macrlc_p, macrlc_np, MACRLC_UL_MU_MIMO)->u8ptr;
   LOG_I(NR_MAC,
         "PUSCH Target %d RSSI thresh %d Failure %d, PUCCH Target %d RSSI thresh %d Failure %d\n",
         config.pusch.target_snrx10,
@@ -1658,6 +1660,7 @@ static nr_mac_config_t get_mac_config(configmodule_interface_t *cfg,
         config.pucch.target_snrx10,
         config.pucch.rssi_threshold,
         config.pucch.failure_thres);
+  LOG_I(NR_MAC, "UL MU-MIMO scheduler %s\n", config.ul_mu_mimo ? "enabled" : "disabled");
 
   // BWP
   get_bwp_config(&config, bw, idx);
@@ -1937,6 +1940,8 @@ void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
 
     nrmac->stats_max_ue = *gpd(macrlc_p, macrlc_np, MACRLC_STATS_MAX_UE)->iptr;
     nrmac->print_ue_stats = nrmac->stats_max_ue > 0;
+    if (config.ul_mu_mimo)
+      nrmac->ul_rb_alloc = nr_ul_pf_mu_mimo;
     config_nr_mac_update_cell(cell, &config, scc->uplinkConfigCommon->initialUplinkBWP, idx, macrlc_p, macrlc_np);
 
   nr_mac_cell_config_scc(cell, scc, &config);
