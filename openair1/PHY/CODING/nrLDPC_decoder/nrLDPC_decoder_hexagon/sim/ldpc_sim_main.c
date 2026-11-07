@@ -259,7 +259,7 @@ int main(void)
     for (int w = 0; w < N_WARMUP; w++) {
         if (RUN_K(1)) cnProc_fused(cn_msg, bn_msg, &lut, SIM_Z, 1);
         if (RUN_K(2)) hvx_bnProcPc(&lut, bn_msg, llrProcBuf, llrRes, SIM_Z);
-        if (RUN_K(3)) bnProc_fused(bn_msg, llrRes, cn_msg, &lut, SIM_Z, sim_ac);
+        if (RUN_K(3)) bnProc_fused(bn_msg, llrRes, cn_msg, &lut, SIM_Z, 1, sim_ac);
         if (RUN_K(4)) cnProcPc_fused(llrRes, &lut, SIM_Z, 1, sim_ac);
     }
     nrLDPC_llrRes2llrOut(&lut, (int8_t *)llrout, llrRes, SIM_Z, 1);
@@ -337,7 +337,7 @@ int main(void)
 
         if (RUN_K(3) && it < N_ITER - 1) {  // skip bnProc on last iter (matches device)
             t0 = hexagon_sim_read_pcycles();
-            bnProc_fused(bn_msg, llrRes, cn_msg, &lut, SIM_Z, sim_ac);
+            bnProc_fused(bn_msg, llrRes, cn_msg, &lut, SIM_Z, 1, sim_ac);
             t1 = hexagon_sim_read_pcycles();
             cyc_bnProc += t1 - t0;
         }
