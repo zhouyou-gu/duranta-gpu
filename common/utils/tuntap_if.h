@@ -74,8 +74,17 @@ bool tap_config(const char* ifname);
  * \param[in] instance_id unique instance number, used to create the table
  * \param[in] pdu_session_id PDU session ID, used to create the table
  * \param[in] ipv4 IPv4 address of the UE
+ * \return true on success, otherwise false
  */
-void setup_ue_ipv4_route(const char* ifname, int instance_id, int pdu_session_id, const char *ipv4);
+bool setup_ue_ipv4_route(const char *ifname, int instance_id, int pdu_session_id, const char *ipv4);
+
+/*!
+ * \brief Remove IPv4 policy rules for a UE PDU session without flushing its routes.
+ * \param[in] instance_id unique UE instance number
+ * \param[in] pdu_session_id PDU session ID
+ * \return true on success, otherwise false
+ */
+bool remove_ue_ipv4_rules(int instance_id, int pdu_session_id);
 
 /*!
  * \brief Remove IPv4 policy rules and routes for a UE PDU session.

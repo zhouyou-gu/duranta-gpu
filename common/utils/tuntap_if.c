@@ -283,27 +283,50 @@ static int get_ue_ipv4_route_table_id(int instance_id, int pdu_session_id)
   return 10000 + instance_id * 100 + pdu_session_id;
 }
 
-void setup_ue_ipv4_route(const char *ifname, int instance_id, int pdu_session_id, const char *ipv4)
+bool setup_ue_ipv4_route(const char *ifname, int instance_id, int pdu_session_id, const char *ipv4)
 {
-  int table_id = get_ue_ipv4_route_table_id(instance_id, pdu_session_id);
+  const int table_id = get_ue_ipv4_route_table_id(instance_id, pdu_session_id);
 
   char command_line[500];
-  int res = sprintf(command_line,
-                    "ip rule add from %s/32 table %d && "
-                    "ip rule add to %s/32 table %d && "
-                    "ip route add default dev %s table %d",
-                    ipv4,
-                    table_id,
-                    ipv4,
-                    table_id,
-                    ifname,
-                    table_id);
+  const int res = snprintf(command_line,
+                           sizeof(command_line),
+                           "ip rule add from %s/32 table %d && "
+                           "ip rule add to %s/32 table %d && "
+                           "ip route replace default dev %s table %d",
+                           ipv4,
+                           table_id,
+                           ipv4,
+                           table_id,
+                           ifname,
+                           table_id);
 
-  if (res < 0) {
+  if (res < 0 || res >= (int)sizeof(command_line)) {
     LOG_E(UTIL, "Could not create ip rule/route commands string\n");
-    return;
+    return false;
   }
-  background_system(command_line);
+  if (background_system(command_line) != 0) {
+    LOG_E(UTIL, "Could not set up IPv4 policy routing for table %d\n", table_id);
+    return false;
+  }
+  return true;
+}
+
+bool remove_ue_ipv4_rules(int instance_id, int pdu_session_id)
+{
+  const int table_id = get_ue_ipv4_route_table_id(instance_id, pdu_session_id);
+
+  // Refresh the address selectors without flushing routes from a possibly absent table.
+  char command_line[500];
+  const int res = snprintf(command_line, sizeof(command_line), "ip -4 rule flush table %d", table_id);
+  if (res < 0 || res >= (int)sizeof(command_line)) {
+    LOG_E(UTIL, "Could not create ip rule cleanup string\n");
+    return false;
+  }
+  if (background_system(command_line) != 0) {
+    LOG_E(UTIL, "Could not remove IPv4 policy rules for table %d\n", table_id);
+    return false;
+  }
+  return true;
 }
 
 bool remove_ue_ipv4_route(int instance_id, int pdu_session_id)

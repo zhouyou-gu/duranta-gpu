@@ -1689,7 +1689,7 @@ static int capture_ipv6_addr(const uint8_t *addr, char *ip, size_t len)
  * @brief Process PDU Session Address in PDU Session Establishment Accept message
  *        and configure the tun interface
  */
-static void process_pdu_session_addr(pdu_session_establishment_accept_msg_t *msg,
+static bool process_pdu_session_addr(pdu_session_establishment_accept_msg_t *msg,
                                      int ue_id,
                                      int pdu_session_id,
                                      nas_ue_pdu_tun_t *t)
@@ -1701,13 +1701,13 @@ static void process_pdu_session_addr(pdu_session_establishment_accept_msg_t *msg
     case PDU_SESSION_TYPE_IPV4: {
       char ip[20];
       capture_ipv4_addr(&addr[0], ip, sizeof(ip));
-      nr_ue_tun_create_ip_if(t, ip, NULL, ue_id, pdu_session_id);
+      return nr_ue_tun_create_ip_if(t, ip, NULL, ue_id, pdu_session_id);
     } break;
 
     case PDU_SESSION_TYPE_IPV6: {
       char ipv6[40];
       capture_ipv6_addr(addr, ipv6, sizeof(ipv6));
-      nr_ue_tun_create_ip_if(t, NULL, ipv6, ue_id, pdu_session_id);
+      return nr_ue_tun_create_ip_if(t, NULL, ipv6, ue_id, pdu_session_id);
     } break;
 
     case PDU_SESSION_TYPE_IPV4V6: {
@@ -1715,12 +1715,12 @@ static void process_pdu_session_addr(pdu_session_establishment_accept_msg_t *msg
       capture_ipv6_addr(addr, ipv6, sizeof(ipv6));
       char ipv4[20];
       capture_ipv4_addr(&addr[IPv6_INTERFACE_ID_LENGTH], ipv4, sizeof(ipv4));
-      nr_ue_tun_create_ip_if(t, ipv4, ipv6, ue_id, pdu_session_id);
+      return nr_ue_tun_create_ip_if(t, ipv4, ipv6, ue_id, pdu_session_id);
     } break;
 
     default:
       LOG_E(NAS, "Unknown PDU Session Address type %d\n", msg->pdu_addr_ie.pdu_type);
-      break;
+      return false;
   }
 }
 
@@ -1862,7 +1862,10 @@ static void handle_pdu_session_accept(nr_ue_nas_t *nas, uint8_t *pdu_buffer, uin
   if (msg.pdu_type == PDU_SESSION_TYPE_ETHER) {
     nr_ue_tun_create_eth_if(t);
   } else if (msg.pdu_addr_ie.pdu_length) {
-    process_pdu_session_addr(&msg, nas->UE_id, sm_header.pdu_session_id, t);
+    if (!process_pdu_session_addr(&msg, nas->UE_id, sm_header.pdu_session_id, t)) {
+      LOG_E(NAS, "Could not configure IP interface for PDU session ID %d\n", sm_header.pdu_session_id);
+      return;
+    }
   } else {
     LOG_W(NAS, "Unhandled PDU session type %d, ignoring PDU session ID %d\n", msg.pdu_type, sm_header.pdu_session_id);
     return;
@@ -2949,8 +2952,10 @@ void *nas_nrue(void *args_p)
         nas_ue_pdu_tun_t *t = &nas->pdu_tun[pdu_session_id];
         nr_ue_tun_store_qfi(t, qfi);
         tuntap_generate_ue_ifname(t->ifname, IFF_TUN, nas->UE_id, -1);
-        nr_ue_tun_create_ip_if(t, ip, NULL, nas->UE_id, pdu_session_id);
-        DevAssert(t->sock >= 0);
+        if (!nr_ue_tun_create_ip_if(t, ip, NULL, nas->UE_id, pdu_session_id)) {
+          LOG_E(NAS, "Could not configure noS1 IP interface\n");
+          break;
+        }
         nas->psi_status[pdu_session_id] = PDU_SESSION_ACTIVE;
         send_nas_tun_req(nas, pdu_session_id);
         break;
