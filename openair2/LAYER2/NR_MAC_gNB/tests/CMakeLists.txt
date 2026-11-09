@@ -11,3 +11,8 @@ add_dependencies(tests test_nr_mac_gnb)
 include(GoogleTest)
 # one process per test, see test_nr_mac_gnb.cpp
 gtest_discover_tests(test_nr_mac_gnb)
+
+add_executable(test_nr_ul_mac_pdu test_nr_ul_mac_pdu.c test_nr_mac_gnb_common.c)
+target_link_libraries(test_nr_ul_mac_pdu PRIVATE L2_NR MAC_NR_COMMON SCHED_NR_LIB CONFIG_LIB UTIL ITTI physim_common time_management_core softmodem_common ${T_LIB} asn1_nr_rrc_hdrs asn1_lte_rrc_hdrs)
+add_dependencies(tests test_nr_ul_mac_pdu)
+add_test(NAME test_nr_ul_mac_pdu COMMAND test_nr_ul_mac_pdu)
