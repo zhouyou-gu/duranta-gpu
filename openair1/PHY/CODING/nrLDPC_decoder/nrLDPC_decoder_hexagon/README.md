@@ -1,0 +1,424 @@
+# LDPC Decoder — Hexagon DSP Offload
+
+Offloads 5G NR LDPC belief-propagation decoding from the A78 application cores
+to the Qualcomm Hexagon Compute DSP (cDSP) on the DragonWing IQ-9075 via
+FastRPC.
+
+## Directory layout
+
+```
+nrLDPC_decoder_hexagon/
+├── inc/
+│   └── ldpc_hexagon.idl      FastRPC IDL (qaic → stub + skel + shared header)
+└── src/
+    ├── ldpc_hexagon_arm.c    ARM stub  → libldpc_hexagon.so
+    └── ldpc_hexagon_imp.c    DSP skel  → libldpc_hexagon_skel.so
+```
+
+## Interface
+
+The IDL defines a single RPC function:
+
+```
+long decode(in   sequence<uint8> params,    // 8-byte packed t_nrLDPC_dec_params
+            in   sequence<uint8> llr,        // input LLRs (numLLR × int8)
+            rout sequence<uint8> llr_out,    // posterior LLRs (numLLR × int8)
+            rout sequence<uint8> meta);      // 4-byte LE uint32 = iterations completed
+```
+
+`params` wire format (8 bytes):
+
+| Offset | Field      | Type    | Notes                                  |
+|--------|------------|---------|----------------------------------------|
+| 0      | BG         | uint8   | Base graph 1 or 2                      |
+| 1      | R          | uint8   | Rate: 13, 23, 89 (BG1); 15, 13, 23 (BG2) |
+| 2      | numMaxIter | uint8   | Maximum BP iterations                  |
+| 3      | diag       | uint8   | 0=memcpy passthrough, 1=scatter/gather roundtrip, 2+=full BP |
+| 4–5    | Z          | uint16  | Lifting size (2–384), little-endian    |
+| 6–7    | —          | uint16  | Reserved                               |
+
+The DSP always returns posterior LLRs in `llr_out`. The ARM stub converts to the
+requested `outMode` (bit-packed / int8 / LLR pass-through) locally, and the
+`check_crc` function pointer never crosses the FastRPC boundary.
+
+## ARM stub (`ldpc_hexagon_arm.c` + `ldpc_encoder_optim8segmulti.c`)
+
+`libldpc_hexagon.so` exports the same four symbols as `libldpc.so` so it is a
+drop-in replacement for testing with `ldpctest` and the segmentation layer:
+
+| Symbol         | Source                               | Description                       |
+|----------------|--------------------------------------|-----------------------------------|
+| `LDPCinit()`   | ldpc_hexagon_arm.c                   | Opens FastRPC session, rpcmem init |
+| `LDPCshutdown()` | ldpc_hexagon_arm.c                 | Closes session, releases rpcmem   |
+| `LDPCdecoder()` | ldpc_hexagon_arm.c                  | Offloads decode to cDSP            |
+| `LDPCencoder()` | ldpc_encoder_optim8segmulti.c       | Runs on ARM (not offloaded)        |
+
+The encoder is included unchanged from the standard `libldpc.so` build and
+links against `ldpc_segment` and `ldpc_gen_HEADERS` exactly as it does there.
+Offloading the encoder to the DSP may be evaluated separately.
+
+`LDPCdecoder` flow:
+1. Calls `nrLDPC_init` to derive `numLLR` from BG/Z/R.
+2. Uses four ION-backed rpcmem buffers pre-allocated in `LDPCinit` (params, LLR in, LLR out, meta).
+3. Copies input LLRs, calls `ldpc_hexagon_decode` via FastRPC.
+4. Reads `numIter` from meta; sets abort flag if `numIter >= numMaxIter`.
+5. Converts `llr_out` to the requested output format with a scalar loop.
+
+## DSP implementation (`ldpc_hexagon_imp.c`)
+
+Scalar min-sum belief propagation using the existing portable OAI headers:
+
+| Header reused        | Role                                             |
+|----------------------|--------------------------------------------------|
+| `nrLDPC_types.h`     | Struct definitions (`t_nrLDPC_lut`, etc.)        |
+| `nrLDPCdecoder_defs.h` | Constants (ZMAX, buffer sizes, group counts)   |
+| `nrLDPC_lut.h`       | All static LUT arrays (circShift, BN addresses…) |
+| `nrLDPC_init.h`      | LUT pointer setup (`nrLDPC_init`)                |
+| `nrLDPC_mPass.h`     | Circular memcpy (`nrLDPC_llr2CnProcBuf`, etc.)   |
+
+`#define CODEGEN 1` suppresses the `time_meas.h` dependency inside
+`nrLDPC_types.h`. `sizeofArray` is defined locally before including
+`nrLDPC_mPass.h` to avoid pulling in `common/utils/utils.h`.
+
+### Algorithm
+
+Standard flooding-schedule min-sum BP:
+
+**Initialisation**
+- `nrLDPC_llr2llrProcBuf` — scatter channel LLRs into LLR processing buffer
+- `nrLDPC_llr2CnProcBuf_BG{1,2}` — scatter channel LLRs into CN processing buffer
+
+**Each iteration**
+1. `scalar_cnProc` — CN step (min-sum, scalar)
+2. `nrLDPC_cn2bnProcBuf_BG{1,2}` — CN results → BN processing buffer (circular memcpy)
+3. `scalar_bnProcPc` — BN posterior sum: `llrRes = sat8(llrProcBuf + Σ_k bnProcBuf[k])`
+4. `scalar_bnProc` — BN extrinsic: `bnProcBufRes[k] = sat8(llrRes − bnProcBuf[k])`
+5. `nrLDPC_bn2cnProcBuf_BG{1,2}` — extrinsics → CN processing buffer
+6. `scalar_cnProcPc` — parity check: XOR of sign bits at each CN; returns 0 if all pass
+
+**Output**
+- `nrLDPC_llrRes2llrOut` — gather `llrRes` into external LLR order
+
+### CN processing detail
+
+`cnProc_group` processes one CN group (e.g. G3, G4, …, G19 for BG1):
+
+```
+for each (CN i, lifting symbol z):
+    Pass 1 over all numBN positions k:
+        sgn_all ^= cnProcBuf[startAddr + k*bitOff + i*Z + z]
+        track min1, min2, min1_k
+    Pass 2 — write extrinsic for each position j:
+        mag_j  = (j == min1_k) ? min2 : min1
+        sgn_j  = sgn_all ^ cnProcBuf[..j..]   // product of signs excluding j
+        result = (sgn_j & 0x80) ? -mag_j : mag_j
+```
+
+`bitOff = numCN × NR_LDPC_ZMAX` — stride between BN position layers (bytes).
+
+### Buffer layout in `bnProcBuf` / `bnProcBufRes`
+
+BN groups are indexed by connectivity degree (`cnidx` = number of connected CNs − 1):
+
+```
+bnProcBuf[lut_startAddrBnGroups[g] + k * numBn * ZMAX + b]
+                                      ↑ CN layer k         ↑ BN sample b ∈ [0, numBn*Z)
+```
+
+Only `numBn × Z` bytes are valid within each `numBn × ZMAX`-byte layer; the
+extra `(ZMAX − Z) × numBn` bytes provide alignment for all lifting sizes without
+recomputing offsets.
+
+### Working buffers
+
+All six processing buffers are heap-allocated on the DSP to stay within the
+cDSP thread stack limit (~64 KB):
+
+| Buffer         | Size (bytes)              |
+|----------------|---------------------------|
+| cnProcBuf      | 316 × 384 = 121 344       |
+| cnProcBufRes   | 316 × 384 = 121 344       |
+| bnProcBuf      | 316 × 384 = 121 344       |
+| bnProcBufRes   | 316 × 384 = 121 344       |
+| llrRes         | 27 000                    |
+| llrProcBuf     | 27 000                    |
+| **Total**      | **~540 KB**               |
+
+## Build
+
+### ARM stub — integrated OAI build (recommended)
+
+Add `-DHEXAGON_LDPC=ON` to the normal DragonWing top-level cmake invocation:
+
+```sh
+cd openairinterface5g
+cmake -B build-dragonwing \
+    -DCMAKE_TOOLCHAIN_FILE=cmake_targets/cross-arm-dragonwing.cmake \
+    -DHEXAGON_SDK_ROOT=/opt/Hexagon_SDK/6.4.0.2 \
+    -DHEXAGON_LDPC=ON \
+    .
+cmake --build build-dragonwing --target ldpc_hexagon --target ldpctest
+```
+
+**Important:** always pass `--target ldpc_hexagon` (and optionally `--target ldpctest`).
+A bare `cmake --build build-dragonwing` attempts to build the full OAI tree and
+fails on host-native tool targets (`_check_vcd`, `ldpc_generators`) that require
+a prior native build with `-DNATIVE_DIR`.
+
+CMake may print: *"Manually-specified variables were not used by the project:
+CMAKE_TOOLCHAIN_FILE"* — this warning is harmless.  The toolchain is applied
+correctly (the build targets aarch64); cmake emits the warning because the
+variable is consumed implicitly before the project() call.
+
+`libldpc_hexagon.so` is placed alongside the other OAI loadable modules in
+`build-dragonwing/`. The integrated path uses standard CMake directly (no
+`hexagon_fun.cmake`) so it works correctly within the OAI parent project.
+
+### ARM stub — standalone build
+
+```sh
+cmake -B build-arm \
+    -DHEXAGON_SDK_ROOT=/opt/Hexagon_SDK/6.4.0.2 \
+    -DOAI_SRC_ROOT=/path/to/openairinterface5g \
+    -DCMAKE_TOOLCHAIN_FILE=<oai>/cmake_targets/cross-arm-dragonwing.cmake \
+    -DOS_TYPE=HLOS \
+    <oai>/openair1/PHY/CODING/nrLDPC_decoder/nrLDPC_decoder_hexagon
+cmake --build build-arm
+```
+
+### DSP skel (always built separately with hexagon-clang)
+
+```sh
+cmake -B build-dsp \
+    -DHEXAGON_SDK_ROOT=/opt/Hexagon_SDK/6.4.0.2 \
+    -DHEXAGON_TOOLS_ROOT=/opt/Hexagon_SDK/6.4.0.2/tools/HEXAGON_Tools/19.0.04 \
+    -DOAI_SRC_ROOT=/path/to/openairinterface5g \
+    -DCMAKE_TOOLCHAIN_FILE=/opt/Hexagon_SDK/6.4.0.2/build/cmake/hexagon_toolchain.cmake \
+    -DDSP_VERSION=v73 \
+    <oai>/openair1/PHY/CODING/nrLDPC_decoder/nrLDPC_decoder_hexagon
+cmake --build build-dsp
+```
+
+On a device with a testsig (signed-PD) add `-DLDPC_HEX_VTCM=ON` to enable VTCM
+and the spinning dspqueue worker:
+
+```sh
+cmake -B build-dsp \
+    -DHEXAGON_SDK_ROOT=/opt/Hexagon_SDK/6.4.0.2 \
+    -DHEXAGON_TOOLS_ROOT=/opt/Hexagon_SDK/6.4.0.2/tools/HEXAGON_Tools/19.0.04 \
+    -DOAI_SRC_ROOT=/path/to/openairinterface5g \
+    -DCMAKE_TOOLCHAIN_FILE=/opt/Hexagon_SDK/6.4.0.2/build/cmake/hexagon_toolchain.cmake \
+    -DDSP_VERSION=v73 \
+    -DLDPC_HEX_VTCM=ON \
+    <oai>/openair1/PHY/CODING/nrLDPC_decoder/nrLDPC_decoder_hexagon
+cmake --build build-dsp
+```
+
+Do **not** pass `-DLDPC_HEX_VTCM=ON` for unsigned-PD builds — the
+`compute_resource_*` symbols are absent from the unsigned DSP runtime and will
+cause `AEE_EUNABLETOLOAD` at skel dlopen time.
+
+Confirm the correct DSP ISA version for the IQ-9075:
+```sh
+adb shell cat /sys/devices/soc0/soc_id
+```
+
+### Deploy
+
+Always specify the **full destination path** (not a trailing-slash directory) to
+avoid `adb: remote couldn't create file: Is a directory` errors:
+
+```sh
+adb push build-dragonwing/libldpc_hexagon.so   /usr/lib/rfsa/adsp/libldpc_hexagon.so
+adb push build-dsp/libldpc_hexagon_skel.so     /usr/lib/rfsa/adsp/libldpc_hexagon_skel.so
+```
+
+`/usr/lib/rfsa/adsp/` is the first FastRPC library directory scanned by **both**
+the ARM linker and the DSP skel loader on DragonWing.  Push both the ARM stub
+and the DSP skel there.  `/vendor/lib/rfsa/adsp/` is scanned second; if a stale
+skel exists there it will be shadowed by the `/usr/lib/` copy, but pushing to
+`/vendor/` while `/usr/lib/` has an older version will silently load the wrong
+binary.
+
+### Test with ldpctest
+
+`ldpctest` is an aarch64 test binary built alongside `libldpc_hexagon.so`.  It
+dynamically loads an LDPC library by suffix; `-v _hexagon` selects
+`libldpc_hexagon.so`.
+
+Push and run:
+
+```sh
+adb push build-dragonwing/ldpctest  /data/local/oai/ldpctest
+adb shell chmod +x /data/local/oai/ldpctest
+
+# BG1, K'=8448 (max transport block segment), rate 1/3, 100 trials, SNR=3 dB
+adb shell /data/local/oai/ldpctest -v _hexagon -l 8448 -r 1 -d 3 -n 100 -s 3
+```
+
+Key options:
+
+| Flag | Meaning | Default |
+|------|---------|---------|
+| `-v _hexagon` | Load `libldpc_hexagon.so` | `""` (loads `libldpc.so`) |
+| `-l <K'>` | Payload bits per segment (K' per 38.212 §5.2.2) | 8448 |
+| `-r <n>` / `-d <d>` | Code rate = n/d; supported: 1/3, 2/3, 22/25 (BG1), 1/5, 1/3, 2/3 (BG2) | 1/3 |
+| `-i <N>` | Max decoder iterations | 5 |
+| `-n <N>` | Number of simulation trials | 1 |
+| `-s <dB>` | SNR per information bit (Eb/N₀) | −2 |
+| `-S <N>` | Number of segments (max 8) | 1 |
+
+`ldpctest` prints per-iteration BLER/BER and a timing summary.  If the Hexagon
+skel is not found (`AEE_EUNABLETOLOAD`), verify that
+`libldpc_hexagon_skel.so` is in `/vendor/lib/rfsa/adsp/` and that the skel
+ABI matches (v73 for IQ-9075, soc_id 0x60D).
+
+> **Before you believe any timing from `ldpctest`, the simulator or the DU,
+> check that deep idle is disabled** — see
+> [Deep idle wrecks the measurement](#deep-idle-wrecks-the-measurement-check-this-first)
+> below. It is a sysfs write that does not survive a reboot, and with it left on
+> every number here is roughly 1000 us pessimistic.
+
+## Deep idle wrecks the measurement (check this FIRST)
+
+The ARM thread sleeps waiting for the DSP, so every batch pays one wake. On this platform
+that wake is dominated by cpuidle exit latency, not by the queue:
+
+| cpuidle state | exit latency |
+|---|---|
+| `WFI` | 1 us |
+| `cpu-sleep-0` | **1450 us** |
+| `cpu-sleep-1` | 1763 us |
+
+Measured at 273 PRB / 1 layer / MCS 22, `OAI_LDPC_WORKERS=4`, batch of 18 code blocks:
+
+| | wait | DSP wall | wake | segments decoding | Total PHY proc rx |
+|---|---|---|---|---|---|
+| stock idle | 3000 us | 1837 us | **1163 us** | 3008 us | 5627 us |
+| `state[1-9]` disabled | 2050 us | 1845 us | **205 us** | 2057 us | **3146 us** |
+| polling (`OAI_LDPC_SLEEP=0`) | 1951 us | 1884 us | 67 us | 1958 us | 3803 us |
+
+Disabling deep idle cuts the wake 5.7x and costs nothing. It also speeds up the ARM inner
+receiver (1300 -> 1039 us), which pays the same exit latency. Note the last row: with deep
+idle off, SLEEPING is within 100 us of POLLING while still releasing the ARM core, so the
+usual "poll for latency, sleep for CPU" trade-off mostly disappears -- do not switch the
+default to polling on the strength of a stock-idle measurement.
+
+    for c in /sys/devices/system/cpu/cpu[0-9]*/cpuidle; do
+      for s in $c/state[1-9]; do [ -d "$s" ] && echo 1 > "$s"/disable; done
+    done
+
+This is a sysfs write and does NOT survive a reboot. `setup-sriov.sh` applies it, but that
+script is for the fronthaul, and the CDSP work runs on a kernel where the fronthaul does
+not -- so on a CDSP-only boot nothing applies it and every timing is ~1000 us pessimistic.
+Check `cpu-sleep-0`'s `disable` before trusting any number here; a partially-applied state
+(only `cpu-sleep-1` disabled) has been observed.
+
+## What it costs and what it buys
+
+Measured at 273 PRB / 1 layer, 200 slots, both offloads enabled, against the
+native CPU decoder on the same build:
+
+| | segment decoding | total PHY proc rx |
+|---|---|---|
+| native CPU (`ldpc_optim8seg`) | 7,659 us/slot | 16,726 us/slot |
+| Hexagon, batched, 4 HVX workers | **4,696 us/slot** | **10,869 us/slot** |
+
+Per transport block the batch breaks down as roughly 330 us of HVX compute,
+97 us of DSP-side serial work, 106 us of FastRPC transport and 4 us of ARM-side
+write. The ARM *blocks* on `dspqueue_read` rather than polling, so the FastRPC
+share is a latency charge, not a CPU charge.
+
+The raw per-codeword ratio is 1.6-1.7x, not the ~3.5x a naive batch-versus-
+single-thread comparison suggests: the batch runs four HVX worker contexts while
+the CPU reference runs one core. **The reason to enable this offload is not
+decode throughput — it is that it frees four A78 cores for the TX path**, which
+on this board is where the real-time pressure is.
+
+## Limitations / future work
+
+- The per-codeword decode is still slower than one A78 core's: 110 us on an HVX
+  worker against 183.58 us on the CPU is only 1.67x, and that is with four HVX
+  worker contexts against one ARM core. Do not quote a figure derived from
+  comparing a four-way DSP batch against a single-threaded CPU run.
+- `cnProc` and `bnProc` remain the bulk of the DSP time; the termination test is
+  down to 4%.
+- The scalar baseline has not yet been benchmarked on hardware; expected
+  throughput on the cDSP scalar pipeline is comparable to A78 NEON before HVX
+  vectorisation.
+
+## Pairing with the inner-RX offload
+
+When inner-RX and LDPC both run on the CDSP the stages are kept SEPARATE, in one FastRPC
+dispatch, with the descrambled LLRs left in VTCM as int8 (this batch path's input is already
+`const int8_t *`). Fusing inner-RX and decode per segment was considered and rejected; the
+reasoning and the on-target measurement that settled it are in
+`openair1/PHY/nr_phy_common/hexagon_inner_rx/README.md`, section "Fusing inner-RX with LDPC".
+
+The number that matters here: the batch leaves **28% of worker-time idle** while it drains
+(steady wall 1505 us against a 1080 us balanced ideal, gap ~1.5 codewords). That gap is
+decode-time variance and the ragged tail, NOT pooling overhead -- there are only 15 claims
+per batch, so per-claim cost is ~1% at most. Do not try to fix it by making work units
+coarser; the fix is finer granularity and filling the tail with the next stage's work.
+
+## When FastRPC opens start failing for everything
+
+Symptom: `ldpc_hexagon_open failed: -1`, or `dspqueue_read` returning `0xc` (AEE_EEXPIRED,
+a timed-out wait) -- and crucially it happens for configurations that worked minutes
+earlier, including single-device ones. It reads as "the DSP is broken". It is not; it is
+resource exhaustion.
+
+Cause: both DSP workers SPIN on `dspqueue_read_noblock`, and before the idle watchdog they
+left that loop only on an explicit STOP packet. Any ARM-side death that skips STOP -- a
+`timeout` kill, a crash, Ctrl-C -- left the thread spinning inside the blocking
+`worker_start` FastRPC call, so the PD could never be reclaimed. Each abandoned run leaked
+one, and a sweep of back-to-back runs exhausted the DSP.
+
+The idle watchdog (180 s of silence -> the worker returns) makes this self-healing: 18 runs
+killed mid-flight no longer degrade anything. If you see the symptom anyway, WAIT three
+minutes before concluding something is wrong.
+
+### Do NOT restart the subsystem to clear it
+
+That is what turns a recoverable state into a reboot:
+
+    echo stop  > /sys/class/remoteproc/remoteproc2/state   # cdsp; remoteproc3 is cdsp1
+    echo start > /sys/class/remoteproc/remoteproc2/state
+
+The stop times out waiting for a shutdown response (the spinning worker never answers) but
+eventually completes. The start then takes MINUTES to boot `cdsp0.mbn`. Retrying it, or
+killing the write because it looks hung, interrupts the boot:
+
+    remoteproc remoteproc2: can't lock rproc cdsp: -4     <- EINTR
+    remoteproc remoteproc2: Boot failed: -4
+
+and leaves the writer stuck in D state holding the rproc lock. `kill -9` will not clear a D
+state, every later `start` blocks on the same lock, and the subsystem stays `offline`. At
+that point only a reboot recovers it: `echo b > /proc/sysrq-trigger`, which takes ~25 s.
+Plain `reboot` hangs on this board and needs a power cycle.
+
+If you do restart a subsystem, issue the start ONCE and let it run to completion however
+long it takes.
+
+### After any reboot, re-apply the RT tuning
+
+Nothing survives. A fresh boot comes up `schedutil` at 1632 MHz with cpu-sleep-0/1 ENABLED,
+and every DSP measurement taken in that state is noise -- cpu-sleep-1 costs 1763 us to exit
+against 50-200 us of per-task work. Run:
+
+    adb shell sh /data/oai/dsp-rt-tune.sh
+
+That is the CDSP-only equivalent of the CPU tuning in `setup-sriov.sh`; the latter also does
+SR-IOV/DPDK/hugepage work that is wrong on this kernel, but its CPU tuning is mandatory for
+both. Verify before trusting numbers:
+
+    gov=performance sleep0=1 sleep1=1
+
+## Further reading
+
+`OPTIMISATION-NOTES.md`, next to this file, is the engineering record: how the
+decoder reached its current speed, the optimisations that were tried and lost,
+the bugs that are now fixed and what they looked like, and how to read the DSP's
+PMU. It also carries the `hexagon-sim` recipe you want before trusting any
+Hexagon bit-manipulation intrinsic. None of it is needed to build, deploy or run
+the offload.
