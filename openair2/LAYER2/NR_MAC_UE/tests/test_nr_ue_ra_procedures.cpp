@@ -148,6 +148,23 @@ void nr_mac_rrc_meas_ind_ue(module_id_t module_id,
 #include <cstdio>
 #include "common/utils/LOG/log.h"
 
+TEST(test_mac_reset, clears_regular_bsr_trigger_lcid)
+{
+  NR_UE_MAC_INST_t mac = {0};
+  mac.scheduling_info.BSR_reporting_active = NR_BSR_TRIGGER_REGULAR;
+  mac.scheduling_info.regularBSR_trigger_lcid = 2;
+
+  reset_mac_inst(&mac);
+
+  EXPECT_EQ(mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_NONE);
+  EXPECT_EQ(mac.scheduling_info.regularBSR_trigger_lcid, 0);
+
+  // The scheduler may already have cleared the active flag before reset.
+  mac.scheduling_info.regularBSR_trigger_lcid = 2;
+  reset_mac_inst(&mac);
+  EXPECT_EQ(mac.scheduling_info.regularBSR_trigger_lcid, 0);
+}
+
 TEST(test_init_ra, four_step_cbra)
 {
   NR_UE_MAC_INST_t mac = {0};
