@@ -53,16 +53,6 @@
 int32_t LDPCinit(void);
 int32_t LDPCshutdown(void);
 
-int32_t nrLDPC_coding_init(void)
-{
-  return LDPCinit();
-}
-
-int32_t nrLDPC_coding_shutdown(void)
-{
-  return LDPCshutdown();
-}
-
 /* Deinterleave + rate-dematch + saturate one code block, writing the decoder's
  * int8 input DIRECTLY into the shared batch slot.
  *
@@ -174,6 +164,30 @@ static ldpc_ref_dec_t ldpc_hex_cpu_decoder(void)
   return ref;
 }
 
+/* `max_num_pxsch` is unused: the batch buffers are shared across PxSCHs and are
+ * sized once by LDPCinit(), not per channel. The parameter is part of the
+ * nrLDPC_coding_init_t ABI, so it has to be in the signature -- declaring this
+ * (void) and letting the loader call it with an argument is what the previous
+ * version did. */
+int32_t nrLDPC_coding_init(int max_num_pxsch)
+{
+  (void)max_num_pxsch;
+  int32_t rc = LDPCinit();
+  /* Resolve the CPU decoder here rather than on first use. It only serves
+   * transport blocks below the small-TB gate, but LDPC_HEX_MIN_C_DEFAULT is 3,
+   * so ordinary small uplink grants reach it -- and resolving it lazily put a
+   * dlopen() inside nrLDPC_coding_decoder(), which runs under the L1 RX
+   * deadline. Failing to find it is not fatal: those TBs stay on the DSP. */
+  if (rc == 0 && ldpc_hex_min_c() > 0)
+    ldpc_hex_cpu_decoder();
+  return rc;
+}
+
+int32_t nrLDPC_coding_shutdown(void)
+{
+  return LDPCshutdown();
+}
+
 int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
 {
   int8_t *batch_llr = NULL;
@@ -216,10 +230,20 @@ int32_t nrLDPC_coding_decoder(nrLDPC_slot_decoding_parameters_t *slot)
       cpu_dec = ldpc_hex_cpu_decoder();
 
     if (cpu_dec || !batch_ok || tb->C > max_cb || need > llr_stride) {
-      /* Fall back to one dispatch per code block. Slower, and it holds an ARM
-       * core for the whole decode (that is why the batch exists), but correct --
-       * far better than failing the TB, which is what a transport block larger
-       * than the batch buffers used to get. */
+      /* ---- FALLBACK ONLY: one dispatch per code block, segments sequential ----
+       *
+       * This is NOT how the offload normally runs. The default path is the batch
+       * below: one dispatch for the whole transport block, after which the DSP
+       * decodes its segments concurrently across four HVX worker contexts (see
+       * the QuRT pool in ldpc_hexagon_imp.c). We only get here when the batch
+       * buffers are unmapped, the TB has more code blocks or longer codewords
+       * than they were sized for, or the TB is small enough that the ARM beats
+       * the DSP outright (cpu_dec).
+       *
+       * Slower, and it holds an ARM core for the whole decode -- which is the
+       * thing the batch exists to avoid -- but correct, and far better than
+       * failing the TB, which is what a transport block larger than the batch
+       * buffers used to get. */
       static bool warned = false;
       if (!warned && !cpu_dec) {
         warned = true;
