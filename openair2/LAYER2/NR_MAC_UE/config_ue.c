@@ -1130,9 +1130,11 @@ void nr_rrc_mac_config_req_mib(module_id_t module_id, int cc_idP, NR_MIB_t *mib,
   nr_ue_decode_mib(mac, cc_idP);
   if (get_softmodem_params()->phy_test)
     mac->state = UE_CONNECTED;
-  else if (mac->state == UE_NOT_SYNC_RECONF)
+  else if (mac->state == UE_NOT_SYNC_RECONF) {
     // cell other than the serving cell: wait for its SIB1 before RA
     mac->state = mac->physCellId == mac->phy_config.config_req.cell_config.phy_cell_id ? UE_PERFORMING_RA : UE_NOT_SYNC;
+    mac->synch_request.synch_req.target_Nid_cell = -1;
+  }
 
   ret = pthread_mutex_unlock(&mac->if_mutex);
   AssertFatal(!ret, "mutex failed %d\n", ret);
@@ -1932,6 +1934,7 @@ void nr_rrc_mac_config_req_reset(module_id_t module_id, NR_UE_MAC_reset_cause_t 
       mac->physCellId = mac->ho_source.physCellId;
       mac->phy_config.config_req.carrier_config.dl_frequency = mac->ho_source.dl_frequency;
       mac->phy_config.config_req.carrier_config.uplink_frequency = mac->ho_source.uplink_frequency;
+      mac->synch_request.synch_req.target_Nid_cell = -1;
       break;
     default:
       AssertFatal(false, "Invalid MAC reset cause %d\n", cause);
