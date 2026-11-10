@@ -730,6 +730,7 @@ bool init_RA(NR_UE_MAC_INST_t *mac)
 
   // Random acces procedure initialization
   mac->state = UE_PERFORMING_RA;
+  mac->synch_request.synch_req.target_Nid_cell = -1;
   ra->RA_active = true;
   NR_PRACH_RESOURCES_t *prach_resources = &ra->prach_resources;
   fapi_nr_config_request_t *cfg = &mac->phy_config.config_req;
